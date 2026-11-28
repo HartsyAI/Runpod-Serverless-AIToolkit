@@ -5,8 +5,8 @@ This repository owns the worker image used by HartsyWeb's AI Toolkit backend. It
 Build and push from this directory:
 
 ```bash
-docker build --pull --build-arg AI_TOOLKIT_REVISION=be995185f598c83abb990a088e9f634c4d36eb46 -t your-registry/hartsy-ai-toolkit:be995185 .
-docker push your-registry/hartsy-ai-toolkit:be995185
+docker build --pull --build-arg AI_TOOLKIT_REVISION=89680b0e84a6aa0540d44b93025056b128369e54 -t your-registry/hartsy-ai-toolkit:89680b0e .
+docker push your-registry/hartsy-ai-toolkit:89680b0e
 ```
 
 ## Automatic Docker Hub publishing
@@ -56,7 +56,7 @@ HartsyWeb submits contract version 2 using RunPod's `/run` endpoint:
     "session_id": "aitk-12345-1788050000",
     "config_yaml": "config:\n  name: example\n  process: [...]",
     "dataset_urls": ["https://storage.example/signed-dataset.zip"],
-    "ai_toolkit_revision": "be995185f598c83abb990a088e9f634c4d36eb46"
+    "ai_toolkit_revision": "89680b0e84a6aa0540d44b93025056b128369e54"
   },
   "policy": {
     "executionTimeout": 86400000,
@@ -72,7 +72,7 @@ A completed job returns:
 ```json
 {
   "sessionId": "aitk-12345-1788050000",
-  "aiToolkitRevision": "be995185f598c83abb990a088e9f634c4d36eb46",
+  "aiToolkitRevision": "89680b0e84a6aa0540d44b93025056b128369e54",
   "finalLoss": 0.1842,
   "totalSteps": 3000,
   "artifacts": [
