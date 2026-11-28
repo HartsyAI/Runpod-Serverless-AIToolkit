@@ -24,7 +24,7 @@ import yaml
 
 
 CONTRACT_VERSION = 2
-EXPECTED_REVISION = "be995185f598c83abb990a088e9f634c4d36eb46"
+EXPECTED_REVISION = "89680b0e84a6aa0540d44b93025056b128369e54"
 TOOLKIT_ROOT = Path(os.getenv("AI_TOOLKIT_ROOT", "/app/ai-toolkit")).resolve()
 WORK_ROOT = Path(os.getenv("AITK_WORK_ROOT", "/workspace")).resolve()
 VOLUME_ROOT = Path(os.getenv("AITK_VOLUME_ROOT", "/runpod-volume")).resolve()
