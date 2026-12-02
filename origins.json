@@ -1,0 +1,5 @@
+{
+  "callback": ["https://hartsy.ai"],
+  "upload": ["https://storage.hartsy.ai"],
+  "dataset": ["https://storage.hartsy.ai"]
+}
