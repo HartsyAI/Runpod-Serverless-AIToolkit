@@ -97,7 +97,7 @@ The worker then uploads with TUS 1.0. `uploadToken`, `uploadId`, `mediaType`, `f
 | `checkpoint` | `checkpoints/<name>_<step>.safetensors` | A save made part-way through. Uploaded as soon as the trainer has finished writing it. |
 | `weights` | `model/<name>.safetensors` | The finished model. Taken only after the trainer has exited. |
 | `config` | `config/config.yaml` | The config the run used. |
-| `log` | `log/training.log` | The whole trainer output with progress-bar redraws removed, up to 5 MB. |
+| `log` | `log/training-log.txt` | The whole trainer output with progress-bar redraws removed, up to 5 MB. |
 
 A save is never relabelled as the finished model. `optimizer.pt`, other pickles and hidden files are never uploaded.
 

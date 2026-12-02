@@ -254,7 +254,7 @@ class EndToEndTests(unittest.TestCase):
 
         final = box.hartsy.last("complete")
         files = {entry["path"]: entry for entry in final["files"]}
-        self.assertEqual({"samples/1796017645611__000000000_0.jpg", "samples/1796017645999__000000010_1.jpg", "checkpoints/fox_000000010.safetensors", "model/fox.safetensors", "config/config.yaml", "log/training.log"}, set(files))
+        self.assertEqual({"samples/1796017645611__000000000_0.jpg", "samples/1796017645999__000000010_1.jpg", "checkpoints/fox_000000010.safetensors", "model/fox.safetensors", "config/config.yaml", "log/training-log.txt"}, set(files))
         self.assertTrue(all(entry["outcome"] == "uploaded" for entry in files.values()))
         self.assertEqual("weights", files["model/fox.safetensors"]["kind"])
         self.assertEqual("checkpoint", files["checkpoints/fox_000000010.safetensors"]["kind"])
@@ -271,7 +271,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(model["sha256"], box.storage.metadata[model["artifactId"]]["hashSha256"])
         self.assertEqual([("krea/Krea-2-Turbo", None, None, "hf-token-123456")], box.downloads)
 
-        log_text = bytes(box.storage.uploads[files["log/training.log"]["artifactId"]]).decode()
+        log_text = bytes(box.storage.uploads[files["log/training-log.txt"]["artifactId"]]).decode()
         self.assertIn("Loading model", log_text)
         self.assertNotIn("it/s", log_text)
 
@@ -306,7 +306,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertNotIn("it/s", failed["detail"])
         files = {entry["path"]: entry for entry in failed["files"]}
         self.assertEqual("uploaded", files["checkpoints/fox_000000010.safetensors"]["outcome"])
-        self.assertEqual("uploaded", files["log/training.log"]["outcome"])
+        self.assertEqual("uploaded", files["log/training-log.txt"]["outcome"])
         self.assertNotIn("model/fox.safetensors", files)
 
     def test_a_trainer_that_exits_cleanly_without_a_model_is_a_failure(self):
@@ -499,7 +499,7 @@ class TrainerOutputTests(unittest.TestCase):
     def output(self, text):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        collected = worker.TrainerOutput(Path(temporary.name) / "training.log")
+        collected = worker.TrainerOutput(Path(temporary.name) / "training-log.txt")
         collected.feed(io.BytesIO(text.encode()))
         return collected
 

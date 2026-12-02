@@ -1179,7 +1179,7 @@ class Run:
     def _train(self, job: Job, output_dir: Path, scanner: OutputScanner) -> str:
         config_path = WORK_ROOT / f"{job.session_id}.yaml"
         config_path.write_text(job.config_yaml, encoding="utf-8")
-        output = TrainerOutput(WORK_ROOT / "training.log", self.clock)
+        output = TrainerOutput(WORK_ROOT / "training-log.txt", self.clock)
         self.heartbeat.attach(self.queue, lambda: output.tail(20))
         command = [os.getenv("AI_TOOLKIT_PYTHON", sys.executable), str(TOOLKIT_ROOT / "run.py"), str(config_path)]
         process = subprocess.Popen(command, cwd=TOOLKIT_ROOT if TOOLKIT_ROOT.exists() else None, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=trainer_environment(job), start_new_session=os.name == "posix")
@@ -1264,9 +1264,9 @@ class Run:
         config_path = WORK_ROOT / f"{job.session_id}.yaml"
         if config_path.exists():
             self.queue.add("config/config.yaml", "config", config_path)
-        log_path = WORK_ROOT / "training.log"
+        log_path = WORK_ROOT / "training-log.txt"
         if log_path.exists() and log_path.stat().st_size > 0:
-            self.queue.add("log/training.log", "log", log_path)
+            self.queue.add("log/training-log.txt", "log", log_path)
         self.queue.drain(job.upload_grace_seconds, self.sleep)
 
         files = self.queue.manifest()
