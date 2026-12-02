@@ -12,7 +12,8 @@ RUN rm -rf /app/ai-toolkit \
     && pip install --no-cache-dir --break-system-packages -r /app/ai-toolkit/requirements.txt -r /app/hartsy-ai-toolkit-worker/requirements.txt \
     && git rev-parse HEAD | grep -Fx "${AI_TOOLKIT_REVISION}"
 
-COPY handler.py /app/hartsy-ai-toolkit-worker/handler.py
+COPY worker.py entrypoint.py origins.json /app/hartsy-ai-toolkit-worker/
 WORKDIR /app/hartsy-ai-toolkit-worker
-ENV AI_TOOLKIT_ROOT=/app/ai-toolkit AI_TOOLKIT_REVISION=${AI_TOOLKIT_REVISION} PYTHONUNBUFFERED=1 HF_HOME=/runpod-volume/hf-cache
-CMD ["python", "-u", "handler.py"]
+# The model cache lives on the pod's own disk. There is no network volume.
+ENV AI_TOOLKIT_ROOT=/app/ai-toolkit AI_TOOLKIT_REVISION=${AI_TOOLKIT_REVISION} PYTHONUNBUFFERED=1 HF_HOME=/workspace/hf-cache
+CMD ["python", "-u", "entrypoint.py"]

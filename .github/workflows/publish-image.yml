@@ -37,7 +37,7 @@ jobs:
       - name: Run worker tests
         run: |
           python -m unittest discover -s tests -v
-          python -m py_compile handler.py tests/test_handler.py
+          python -m py_compile worker.py entrypoint.py tests/test_worker.py
 
   image:
     name: Build worker image
