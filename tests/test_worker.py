@@ -21,6 +21,12 @@ import worker
 
 
 TOKEN = "worker-token-0123456789"
+
+
+def safetensors(payload: bytes) -> bytes:
+    """A real .safetensors file holding one tensor: the header's length, the header, then the bytes it describes."""
+    header = json.dumps({"weight": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+    return len(header).to_bytes(8, "little") + header + payload
 UPLOAD_TOKEN = "upload-token-abcdefghij"
 ORIGINS = {"callback": {"https://hartsy.example"}, "upload": {"https://storage.example"}, "dataset": {"https://storage.example"}}
 
@@ -74,6 +80,8 @@ class FakeHartsy:
             cancel = self.cancel or (self.cancel_after_progress is not None and count >= self.cancel_after_progress)
             return Reply(200, {"cancel": cancel})
         if name == "file":
+            if payload["fileName"] != payload["path"].rsplit("/", 1)[1]:
+                return Reply(422, {"error": "The file path is not allowed"})
             identifier = hashlib.sha1(payload["path"].encode()).hexdigest()[:12]
             return Reply(200, {"artifactId": identifier, "uploadId": identifier, "uploadToken": UPLOAD_TOKEN, "tusEndpoint": "https://storage.example/api/tus/uploads", "mediaType": "TrainingArtifact", "alreadyStored": False})
         if name in {"complete", "failed"} and self.refuse_final:
@@ -152,9 +160,13 @@ def loss_database(path, points):
 FAKE_TRAINER = textwrap.dedent(
     '''
     """Stands in for AI Toolkit's run.py. What it does is chosen by the config's fake_mode."""
-    import sqlite3, sys, time
+    import json, sqlite3, sys, time
     from pathlib import Path
     import yaml
+
+    def safetensors(payload):
+        header = json.dumps({"weight": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+        return len(header).to_bytes(8, "little") + header + payload
 
     config = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))["config"]
     process = config["process"][0]
@@ -178,9 +190,9 @@ FAKE_TRAINER = textwrap.dedent(
     (out / "samples" / "1796017645611__000000000_0.jpg").write_bytes(b"sample zero")
     (out / "samples" / "1796017645999__000000010_1.jpg").write_bytes(b"sample ten")
     loss([(1, 0.9), (10, 0.5)])
-    (out / f"{name}_000000010.safetensors").write_bytes(b"checkpoint ten" * 100)
+    (out / f"{name}_000000010.safetensors").write_bytes(safetensors(b"checkpoint ten" * 100))
     (out / "optimizer.pt").write_bytes(b"optimizer state")
-    (out / ".hidden.safetensors").write_bytes(b"hidden")
+    (out / ".hidden.safetensors").write_bytes(safetensors(b"hidden"))
     if mode == "fail":
         sys.stderr.write("\\r 60%|######    | 12/20 [00:02<00:01, 9.5it/s]\\n")
         sys.stderr.write("Traceback (most recent call last):\\n  File \\"run.py\\", line 1, in <module>\\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB\\n")
@@ -188,7 +200,10 @@ FAKE_TRAINER = textwrap.dedent(
         sys.exit(1)
     loss([(20, 0.25)])
     if mode != "no_model":
-        (out / f"{name}.safetensors").write_bytes(b"final weights" * 200)
+        (out / f"{name}.safetensors").write_bytes(safetensors(b"final weights" * 200))
+    if mode == "cut_short":
+        whole = safetensors(b"a save the trainer was killed while writing" * 50)
+        (out / f"{name}_000000020.safetensors").write_bytes(whole[: len(whole) // 2])
     print("Saved")
     '''
 )
@@ -266,7 +281,7 @@ class EndToEndTests(unittest.TestCase):
 
         model = files["model/fox.safetensors"]
         stored = bytes(box.storage.uploads[model["artifactId"]])
-        self.assertEqual(b"final weights" * 200, stored)
+        self.assertEqual(safetensors(b"final weights" * 200), stored)
         self.assertEqual(hashlib.sha256(stored).hexdigest(), model["sha256"])
         self.assertEqual(model["sha256"], box.storage.metadata[model["artifactId"]]["hashSha256"])
         self.assertEqual([("krea/Krea-2-Turbo", None, None, "hf-token-123456")], box.downloads)
@@ -321,6 +336,47 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual("checkpoint", kinds["checkpoints/fox_000000010.safetensors"])
         self.assertNotIn("weights", kinds.values())
 
+    def test_the_config_is_sent_under_the_name_in_its_path(self):
+        """On the pod the config is named after the session. Hartsy and storage are given the name in the path."""
+        box = Sandbox(self)
+        with contextlib.redirect_stdout(io.StringIO()):
+            box.run().execute()
+        files = {entry["path"]: entry for entry in box.hartsy.last("complete")["files"]}
+        self.assertEqual("uploaded", files["config/config.yaml"]["outcome"])
+        self.assertEqual("config.yaml", box.storage.metadata[files["config/config.yaml"]["artifactId"]]["filename"])
+        self.assertEqual("training-log.txt", box.storage.metadata[files["log/training-log.txt"]["artifactId"]]["filename"])
+
+    def test_a_save_cut_short_by_a_killed_trainer_is_not_uploaded(self):
+        box = Sandbox(self, mode="cut_short")
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = box.run().execute()
+        self.assertEqual("completed", outcome)
+        paths = [entry["path"] for entry in box.hartsy.last("complete")["files"]]
+        self.assertIn("checkpoints/fox_000000010.safetensors", paths)
+        self.assertNotIn("checkpoints/fox_000000020.safetensors", paths)
+
+    def test_a_run_whose_name_ends_in_digits_still_has_a_finished_model(self):
+        box = Sandbox(self)
+        config = worker.yaml.safe_load(box.job["configYaml"])
+        config["config"]["name"] = "style_202612"
+        box.job["configYaml"] = worker.yaml.safe_dump(config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = box.run().execute()
+        self.assertEqual("completed", outcome)
+        kinds = {entry["path"]: entry["kind"] for entry in box.hartsy.last("complete")["files"]}
+        self.assertEqual("weights", kinds["model/style_202612.safetensors"])
+        self.assertEqual("checkpoint", kinds["checkpoints/style_202612_000000010.safetensors"])
+
+    def test_three_refused_heartbeats_stop_a_run_nobody_will_accept(self):
+        box = Sandbox(self, mode="hang")
+        original = box.hartsy.request
+        box.hartsy.request = lambda method, url, **arguments: Reply(404, {}) if url.endswith("/progress") else original(method, url, **arguments)
+        started = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = box.run().execute()
+        self.assertEqual("cancelled", outcome)
+        self.assertLess(time.monotonic() - started, 60)
+
     def test_optimizer_state_and_hidden_files_are_never_uploaded(self):
         box = Sandbox(self)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -364,7 +420,7 @@ class EndToEndTests(unittest.TestCase):
         out = box.output / "fox"
         (out / "samples").mkdir(parents=True)
         (out / "samples" / "1796017645611__000000000_0.jpg").write_bytes(b"sample")
-        (out / "fox.safetensors").write_bytes(b"weights")
+        (out / "fox.safetensors").write_bytes(safetensors(b"weights"))
         loss_database(out / "loss_log.db", [(20, 0.3)])
         (box.work / "run-state.json").write_text(json.dumps({"trainerStarted": True, "trainerExit": 0}), encoding="utf-8")
         (box.toolkit / "run.py").write_text("raise SystemExit('the trainer must not start again')", encoding="utf-8")
@@ -380,7 +436,7 @@ class EndToEndTests(unittest.TestCase):
         box = Sandbox(self)
         out = box.output / "fox"
         out.mkdir(parents=True)
-        (out / "fox_000000010.safetensors").write_bytes(b"checkpoint")
+        (out / "fox_000000010.safetensors").write_bytes(safetensors(b"checkpoint"))
         (box.work / "run-state.json").write_text(json.dumps({"trainerStarted": True}), encoding="utf-8")
         with contextlib.redirect_stdout(io.StringIO()):
             outcome = box.run().execute()
@@ -488,6 +544,45 @@ class UploadTests(unittest.TestCase):
         self.settle(queue)
         self.assertEqual({"samples/a.jpg": "refused", "samples/b.jpg": "uploaded"}, {entry["path"]: entry["outcome"] for entry in queue.manifest()})
 
+    def test_a_closed_queue_changes_no_outcome_afterwards(self):
+        """Once the queue has reported a file as not saved, a late upload attempt cannot turn it into uploaded."""
+        queue = self.queue()
+        queue.add("samples/a.jpg", "sample", self.file("a.jpg"))
+        self.storage.down = True
+        with contextlib.redirect_stdout(io.StringIO()):
+            queue.drain(0)
+        self.storage.down = False
+        self.now += 10_000
+        self.assertFalse(queue.pump())
+        self.assertEqual("not_saved", queue.manifest()[0]["outcome"])
+        self.assertEqual({}, self.storage.uploads)
+
+    def test_an_upload_stops_between_chunks_when_the_queue_closes(self):
+        path = self.file(size=1000)
+        slot = {"tusEndpoint": "https://storage.example/api/tus/uploads", "uploadToken": UPLOAD_TOKEN, "uploadId": "x"}
+        location = self.uploader.create(path, slot, "0" * 64)
+        stop = worker.threading.Event()
+        stop.set()
+        with self.assertRaises(worker.UploadAborted):
+            self.uploader.send(path, location, 0, stop)
+        self.assertEqual(0, len(self.storage.uploads["x"]))
+
+    def test_a_redirect_from_storage_does_not_count_as_a_stored_chunk(self):
+        path = self.file(size=300)
+        slot = {"tusEndpoint": "https://storage.example/api/tus/uploads", "uploadToken": UPLOAD_TOKEN, "uploadId": "x"}
+        location = self.uploader.create(path, slot, "0" * 64)
+        self.storage.patch = lambda *arguments, **keywords: Reply(302, None, {"Location": "https://elsewhere.example/"})
+        with self.assertRaises(ConnectionError):
+            self.uploader.send(path, location, 0)
+
+    def test_a_queue_that_cannot_write_its_state_keeps_uploading(self):
+        path = self.file()
+        queue = self.queue()
+        queue.add("samples/a.jpg", "sample", path)
+        with mock.patch.object(Path, "write_text", side_effect=OSError(28, "No space left on device")):
+            self.settle(queue)
+        self.assertEqual("uploaded", queue.manifest()[0]["outcome"])
+
     def test_an_upload_endpoint_outside_the_allowlist_is_never_contacted(self):
         slot = {"tusEndpoint": "https://elsewhere.example/api/tus/uploads", "uploadToken": UPLOAD_TOKEN, "uploadId": "x"}
         with self.assertRaisesRegex(ValueError, "not allowlisted"):
@@ -510,6 +605,27 @@ class TrainerOutputTests(unittest.TestCase):
         self.assertEqual("Traceback (most recent call last):\n  File \"run.py\", line 9\nRuntimeError: CUDA out of memory", detail)
         self.assertEqual("out_of_memory", worker.classify_error(detail))
 
+    def test_a_traceback_glued_to_the_end_of_a_progress_bar_is_kept(self):
+        """tqdm does not end its line, so the first line of the traceback arrives on the same line as the bar."""
+        text = " 10%|#         | 45/1500 [00:30<16:00, 1.5it/s]Traceback (most recent call last):\n  File \"run.py\", line 9\ntorch.OutOfMemoryError: CUDA out of memory\n"
+        collected = self.output(text)
+        self.assertEqual("Traceback (most recent call last):\n  File \"run.py\", line 9\ntorch.OutOfMemoryError: CUDA out of memory", worker.extract_error(collected.lines()))
+
+    def test_a_line_that_cannot_be_handled_does_not_stop_the_reader(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        collected = worker.TrainerOutput(Path(temporary.name) / "training-log.txt")
+        calls = []
+
+        def sometimes(text):
+            calls.append(text)
+            if len(calls) == 1:
+                raise RuntimeError("Set changed size during iteration")
+
+        with mock.patch.object(collected, "line", side_effect=sometimes), contextlib.redirect_stdout(io.StringIO()):
+            collected.feed(io.BytesIO(b"first\nsecond\nthird\n"))
+        self.assertEqual(["first", "second", "third"], calls)
+
     def test_without_a_traceback_the_last_error_line_is_reported(self):
         collected = self.output("starting\nValueError: bad rank\nshutting down\n\r 5%|  | 1/20 [00:01<00:10, 1.0s/it]\n")
         self.assertEqual("ValueError: bad rank", worker.extract_error(collected.lines()))
@@ -522,6 +638,7 @@ class TrainerOutputTests(unittest.TestCase):
 
     def test_a_secret_in_trainer_output_is_not_kept(self):
         worker.register_secret("hf_secret_value_123")
+        self.addCleanup(worker._secrets.discard, "hf_secret_value_123")
         collected = self.output("using token hf_secret_value_123\n")
         self.assertEqual(["using token [redacted]"], collected.lines())
 
@@ -571,6 +688,46 @@ class ScannerAndLossTests(unittest.TestCase):
             self.assertTrue(worker.is_settled(path, sizes, minimum_age=5, now=later))
             self.assertFalse(worker.is_settled(path, sizes, minimum_age=3600, now=later))
 
+    def test_a_safetensors_file_is_whole_only_when_it_is_as_long_as_its_header_says(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            whole = Path(temporary) / "whole.safetensors"
+            whole.write_bytes(safetensors(b"x" * 500))
+            cut = Path(temporary) / "cut.safetensors"
+            cut.write_bytes(whole.read_bytes()[:-100])
+            junk = Path(temporary) / "junk.safetensors"
+            junk.write_bytes(b"not a safetensors file at all")
+            self.assertTrue(worker.is_whole_safetensors(whole))
+            self.assertFalse(worker.is_whole_safetensors(cut))
+            self.assertFalse(worker.is_whole_safetensors(junk))
+            self.assertFalse(worker.is_whole_safetensors(Path(temporary) / "missing.safetensors"))
+
+    def test_only_a_loss_is_read_as_the_loss(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "loss_log.db"
+            connection = sqlite3.connect(database)
+            connection.executescript(
+                """
+                CREATE TABLE metric_keys (key TEXT PRIMARY KEY, first_seen_step INTEGER, last_seen_step INTEGER);
+                CREATE TABLE metrics (step INTEGER NOT NULL, key TEXT NOT NULL, value_real REAL, value_text TEXT, PRIMARY KEY (step, key));
+                INSERT INTO metric_keys VALUES ('learning_rate', 1, 1);
+                INSERT INTO metrics VALUES (10, 'learning_rate', 0.0001, NULL);
+                """
+            )
+            connection.commit()
+            connection.close()
+            self.assertEqual([], worker.read_loss(database))
+
+    def test_loss_points_added_while_a_report_is_on_its_way_are_kept(self):
+        status = worker.Status(step=5, total_steps=10, new_loss=[(1, 0.9), (2, 0.8)])
+
+        class Client:
+            def progress(self, payload):
+                status.new_loss.append((3, 0.7))  # the run adds a point while the report is in flight
+                return {}
+
+        worker.Heartbeat(Client(), status, None, lambda: [], "A40").beat()
+        self.assertEqual([(3, 0.7)], status.new_loss)
+
     def test_loss_that_is_not_a_number_is_left_out(self):
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "loss_log.db"
@@ -594,16 +751,16 @@ class ScannerAndLossTests(unittest.TestCase):
 
 
 class EnvironmentTests(unittest.TestCase):
-    SOURCE = {"PATH": "/usr/bin", "HF_HOME": "/workspace/hf-cache", "RUNPOD_API_KEY": "rp", "RUNPOD_POD_ID": "pod", "HARTSY_WORKER_TOKEN": "t", "HARTSY_CALLBACK_URL": "https://hartsy.example", "HF_TOKEN": "hf", "AWS_SECRET_ACCESS_KEY": "s"}
+    SOURCE = {"PATH": "/usr/bin", "HF_HOME": "/workspace/hf-cache", "TOKENIZERS_PARALLELISM": "false", "RUNPOD_API_KEY": "rp", "RUNPOD_POD_ID": "pod", "HARTSY_WORKER_TOKEN": "t", "HARTSY_CALLBACK_URL": "https://hartsy.example", "HF_TOKEN": "hf", "AWS_SECRET_ACCESS_KEY": "s"}
 
     def job(self, needs_token, offline):
         return mock.Mock(trainer_needs_hf_token=needs_token, trainer_offline=offline)
 
     def test_the_trainer_gets_no_pod_key_and_no_worker_token(self):
         environment = worker.trainer_environment(self.job(True, False), self.SOURCE)
-        self.assertEqual({"PATH": "/usr/bin", "HF_HOME": "/workspace/hf-cache", "HF_TOKEN": "hf"}, environment)
+        self.assertEqual({"PATH": "/usr/bin", "HF_HOME": "/workspace/hf-cache", "TOKENIZERS_PARALLELISM": "false", "HF_TOKEN": "hf"}, environment)
 
-    def test_a_trainer_that_runs_offline_gets_no_hugging_face_token(self):
+    def test_a_trainer_that_needs_no_token_gets_none_and_one_that_runs_offline_is_told_so(self):
         environment = worker.trainer_environment(self.job(False, True), self.SOURCE)
         self.assertNotIn("HF_TOKEN", environment)
         self.assertEqual("1", environment["HF_HUB_OFFLINE"])
@@ -708,6 +865,30 @@ class ContractTests(unittest.TestCase):
             bad.write_text(json.dumps({"callback": ["https://hartsy.ai/path"], "upload": ["https://s.example"], "dataset": ["https://s.example"]}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "must not carry a path"):
                 worker.load_origins(bad)
+
+    def test_a_redirect_is_not_an_answer_from_hartsy(self):
+        hartsy = FakeHartsy({})
+        hartsy.request = lambda method, url, **arguments: Reply(302, None, {"Location": "https://elsewhere.example/"})
+        client = worker.HartsyClient("https://hartsy.example", "71", TOKEN, ORIGINS["callback"], session=hartsy, pause=lambda _: None)
+        reached = client.last_reached
+        with self.assertRaises(ConnectionError):
+            client.complete({"files": []})
+        self.assertEqual(reached, client.last_reached)
+
+    def test_an_ended_run_never_exits_with_the_code_python_crashes_with(self):
+        import entrypoint
+        self.assertNotIn(1, {worker.EXIT_COMPLETED, worker.EXIT_FAILED, worker.EXIT_COULD_NOT_START})
+        self.assertEqual({worker.EXIT_COMPLETED, worker.EXIT_FAILED, worker.EXIT_COULD_NOT_START}, entrypoint.EXPECTED_EXIT_CODES)
+
+    def test_job_numbers_that_are_not_numbers_are_a_bad_config(self):
+        payload = {
+            "contractVersion": 3, "sessionId": "aitk-71", "aiToolkitRevision": worker.EXPECTED_REVISION,
+            "configYaml": worker.yaml.safe_dump({"config": {"name": "fox", "process": [{"training_folder": str(worker.OUTPUT_ROOT), "datasets": [{"folder_path": str(worker.DATASET_ROOT / "a")}]}]}}),
+            "datasetUrls": ["https://storage.example/dataset.zip"], "uploadGraceSeconds": "soon",
+        }
+        with self.assertRaises(worker.WorkerError) as raised:
+            worker.parse_job(payload)
+        self.assertEqual("bad_config", raised.exception.error_class)
 
     def test_a_refusal_from_hartsy_is_not_retried(self):
         hartsy = FakeHartsy({})

@@ -44,6 +44,9 @@ ORIGINS_FILE = Path(__file__).with_name("origins.json")
 MAX_ARCHIVE_BYTES = max(1, int(os.getenv("AITK_MAX_ARCHIVE_BYTES", str(4 * 1024**3))))
 MAX_EXTRACTED_BYTES = max(1, int(os.getenv("AITK_MAX_EXTRACTED_BYTES", str(8 * 1024**3))))
 MAX_DATASET_ARCHIVES = max(1, int(os.getenv("AITK_MAX_DATASET_ARCHIVES", "8")))
+# What the worker process exits with. None of them is 1, which is what Python exits with when it crashes, so the
+# entrypoint can tell an ended run from a dead worker.
+EXIT_COMPLETED, EXIT_FAILED, EXIT_COULD_NOT_START = 0, 10, 11
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
 MAX_LOG_BYTES = 5 * 1024 * 1024
 MAX_ERROR_DETAIL_CHARS = 4096
@@ -56,10 +59,12 @@ CHECKPOINT_NAME = re.compile(r"_(\d{6,})\.safetensors$", re.IGNORECASE)
 SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PROGRESS_BAR = re.compile(r"\d+%\|.*\||\|\s*\d+/\d+\s*\[|\d+(\.\d+)?\s?(it/s|s/it)\b")
 ERROR_LINE = re.compile(r"^\s*[\w.]*(Error|Exception)\b.*:")
+# tqdm does not end its line, so what the trainer prints next is glued to the end of the bar.
+AFTER_PROGRESS_BAR = re.compile(r"^.*(?:it/s|s/it)\]?")
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 MAX_DATASET_REDIRECTS = 5
 DEFAULT_STALL = {"startupSeconds": 3600, "stepSeconds": 3600, "silenceSeconds": 1200}
-SECRET_ENVIRONMENT = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD)", re.IGNORECASE)
+SECRET_ENVIRONMENT = re.compile(r"(^|_)(KEY|TOKEN|SECRET|PASSWORD)(_|$)", re.IGNORECASE)
 
 ERROR_CLASSES: list[tuple[str, re.Pattern[str]]] = [
     ("out_of_memory", re.compile(r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED", re.IGNORECASE)),
@@ -93,7 +98,7 @@ def register_secret(value: str | None) -> None:
 
 def scrub(text: str) -> str:
     """Replace every registered secret in a piece of text."""
-    for secret in _secrets:
+    for secret in tuple(_secrets):
         text = text.replace(secret, "[redacted]")
     return text
 
@@ -252,6 +257,14 @@ def parse_job(payload: dict[str, Any]) -> Job:
     except ValueError as error:
         raise WorkerError("bad_config", str(error)) from error
 
+    try:
+        return _job_from(payload, session_id, config_yaml, run_name, process, urls, models)
+    except (ValueError, TypeError) as error:
+        raise WorkerError("bad_config", f"The job has a value that is not a number: {error}") from error
+
+
+def _job_from(payload: dict[str, Any], session_id: str, config_yaml: str, run_name: str, process: dict[str, Any], urls: list[str], models: list[dict[str, Any]]) -> Job:
+    """Build the job once its shape has been checked."""
     prompts = payload.get("samplePrompts")
     if not isinstance(prompts, list):
         prompts = (process.get("sample") or {}).get("prompts") or []
@@ -368,8 +381,8 @@ def extract_archive(archive_path: Path, destination: Path, max_bytes: int = MAX_
 
 def prepare_dataset(job: Job, allowed: set[str]) -> None:
     """Download and unpack every dataset archive into the dataset root."""
-    require_free_disk(WORK_ROOT, job.dataset_bytes, "dataset")
     reset_directory(DATASET_ROOT)
+    require_free_disk(DATASET_ROOT, job.dataset_bytes, "dataset")
     remaining_archive, remaining_extracted = MAX_ARCHIVE_BYTES, MAX_EXTRACTED_BYTES
     for index, url in enumerate(job.dataset_urls):
         archive_path = WORK_ROOT / f"dataset-{index}.zip"
@@ -380,7 +393,8 @@ def prepare_dataset(job: Job, allowed: set[str]) -> None:
             except (ValueError, zipfile.BadZipFile) as error:
                 raise WorkerError("bad_config", f"Dataset archive {index + 1} could not be used: {error}") from error
             except requests.RequestException as error:
-                raise WorkerError("download_failed", f"Dataset archive {index + 1} could not be downloaded: {error}") from error
+                # The archive address is signed, so only the kind of failure is reported.
+                raise WorkerError("download_failed", f"Dataset archive {index + 1} could not be downloaded: {type(error).__name__}") from error
         finally:
             archive_path.unlink(missing_ok=True)
 
@@ -460,10 +474,12 @@ class HartsyClient:
         for attempt in range(1, attempts + 1):
             try:
                 response = self._session.request(method, f"{self._root}/{path}", headers=self._headers, data=None if payload is None else json.dumps(payload, allow_nan=False), timeout=timeout, allow_redirects=False)
-                self.last_reached = time.monotonic()
                 if 400 <= response.status_code < 500 and response.status_code not in {408, 429}:
                     raise Refused(response.status_code, scrub(response.text[:500]))
-                response.raise_for_status()
+                if not 200 <= response.status_code < 300:
+                    # A redirect or a proxy's error page is not Hartsy answering.
+                    raise ConnectionError(f"unexpected status {response.status_code}")
+                self.last_reached = time.monotonic()
                 return response.json() if response.content else {}
             except Refused:
                 raise
@@ -515,6 +531,10 @@ def tus_metadata(values: dict[str, str]) -> str:
     return ",".join(f"{key} {base64.b64encode(value.encode('utf-8')).decode('ascii')}" for key, value in values.items() if value)
 
 
+class UploadAborted(RuntimeError):
+    """An upload was stopped on purpose, between two chunks."""
+
+
 class TusUploader:
     """A small TUS 1.0 client. An interrupted upload continues from the offset storage reports."""
 
@@ -523,13 +543,14 @@ class TusUploader:
         self._session = session or requests.Session()
         self._chunk_bytes = chunk_bytes
 
-    def create(self, path: Path, slot: dict[str, Any], sha256: str) -> str:
+    def create(self, path: Path, slot: dict[str, Any], sha256: str, file_name: str | None = None) -> str:
         """Open an upload and return its URL."""
+        file_name = file_name or path.name
         endpoint = require_allowed(str(slot["tusEndpoint"]), self._allowed, "Upload endpoint")
         register_secret(str(slot["uploadToken"]))
         metadata = tus_metadata({
-            "filename": path.name,
-            "filetype": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            "filename": file_name,
+            "filetype": mimetypes.guess_type(file_name)[0] or "application/octet-stream",
             "uploadToken": str(slot["uploadToken"]),
             "uploadId": str(slot["uploadId"]),
             "mediaType": str(slot.get("mediaType") or "TrainingArtifact"),
@@ -550,19 +571,26 @@ class TusUploader:
         response = self._session.head(location, headers={"Tus-Resumable": "1.0.0"}, timeout=30, allow_redirects=False)
         if response.status_code in {404, 410}:
             return None
-        response.raise_for_status()
-        return int(response.headers.get("Upload-Offset", "0"))
+        if response.status_code != 200 or "Upload-Offset" not in response.headers:
+            raise ConnectionError(f"storage did not report an offset ({response.status_code})")
+        return int(response.headers["Upload-Offset"])
 
-    def send(self, path: Path, location: str, offset: int) -> None:
-        """Send the rest of a file from an offset."""
+    def send(self, path: Path, location: str, offset: int, abort: threading.Event | None = None) -> None:
+        """Send the rest of a file from an offset. Stops between chunks when asked to."""
         size = path.stat().st_size
         with path.open("rb") as stream:
             while offset < size:
+                if abort is not None and abort.is_set():
+                    raise UploadAborted("the upload was stopped")
                 stream.seek(offset)
                 chunk = stream.read(self._chunk_bytes)
+                if not chunk:
+                    raise FileNotFoundError(f"{path.name} is shorter than it was")
                 response = self._session.patch(location, data=chunk, headers={"Tus-Resumable": "1.0.0", "Upload-Offset": str(offset), "Content-Type": "application/offset+octet-stream"}, timeout=(30, 600), allow_redirects=False)
-                response.raise_for_status()
-                offset = int(response.headers.get("Upload-Offset", str(offset + len(chunk))))
+                if response.status_code not in {200, 204} or "Upload-Offset" not in response.headers:
+                    # Anything else, a redirect included, did not store the chunk. The next try asks storage where it is.
+                    raise ConnectionError(f"storage did not take the chunk ({response.status_code})")
+                offset = int(response.headers["Upload-Offset"])
 
 
 @dataclass
@@ -607,6 +635,9 @@ class UploadQueue:
         self._files: dict[str, QueuedFile] = {}
         self._deadline: float | None = None
         self._stop = threading.Event()
+        self._abort = threading.Event()
+        # Held for the whole of one upload attempt, so closing the queue waits for the attempt in flight to stop.
+        self._pump_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._load()
 
@@ -623,9 +654,13 @@ class UploadQueue:
             log("the saved upload queue could not be read; starting it empty")
 
     def _save(self) -> None:
-        temporary = self._state_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps([entry.to_state() for entry in self._files.values()]), encoding="utf-8")
-        temporary.replace(self._state_path)
+        """Keep the queue on disk for a restarted worker process. A disk too full to write it does not stop the uploads."""
+        try:
+            temporary = self._state_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps([entry.to_state() for entry in self._files.values()]), encoding="utf-8")
+            temporary.replace(self._state_path)
+        except OSError as error:
+            log(f"the upload queue could not be written to disk: {type(error).__name__}")
 
     def add(self, relative: str, kind: str, source: Path, step: int | None = None, prompt: str | None = None) -> bool:
         """Queue a finished file once. Returns whether it was new."""
@@ -662,29 +697,36 @@ class UploadQueue:
 
     def pump(self) -> bool:
         """Work on the next file that is due. Returns whether anything was attempted."""
-        now = self._clock()
-        with self._lock:
-            entry = next((item for item in self._files.values() if item.outcome == "waiting" and item.next_try <= now), None)
-        if entry is None:
-            return False
-        try:
-            self._upload(entry)
-            entry.outcome = "uploaded"
-            if Path(entry.source).parent.name == "staging":
-                Path(entry.source).unlink(missing_ok=True)
-        except Refused as error:
-            entry.outcome = "refused"
-            log(f"upload of {entry.relative} was refused ({error.status})")
-        except FileNotFoundError:
-            entry.outcome = "not_saved"
-            log(f"{entry.relative} is no longer on disk")
-        except Exception as error:
-            entry.attempts += 1
-            entry.next_try = self._clock() + min(120, 5 * 2 ** min(entry.attempts, 5))
-            log(f"upload of {entry.relative} failed (attempt {entry.attempts}): {type(error).__name__}")
-        with self._lock:
-            self._save()
-        return True
+        with self._pump_lock:
+            if self._abort.is_set():
+                return False
+            now = self._clock()
+            with self._lock:
+                entry = next((item for item in self._files.values() if item.outcome == "waiting" and item.next_try <= now), None)
+            if entry is None:
+                return False
+            outcome, retry_at = "waiting", entry.next_try
+            try:
+                self._upload(entry)
+                outcome = "uploaded"
+                if Path(entry.source).parent.name == "staging":
+                    Path(entry.source).unlink(missing_ok=True)
+            except Refused as error:
+                outcome = "refused"
+                log(f"upload of {entry.relative} was refused ({error.status})")
+            except FileNotFoundError:
+                outcome = "not_saved"
+                log(f"{entry.relative} is no longer on disk")
+            except UploadAborted:
+                pass
+            except Exception as error:
+                entry.attempts += 1
+                retry_at = self._clock() + min(120, 5 * 2 ** min(entry.attempts, 5))
+                log(f"upload of {entry.relative} failed (attempt {entry.attempts}): {type(error).__name__}")
+            with self._lock:
+                entry.outcome, entry.next_try = outcome, retry_at
+                self._save()
+            return True
 
     def _upload(self, entry: QueuedFile) -> None:
         path = Path(entry.source)
@@ -693,8 +735,8 @@ class UploadQueue:
             entry.sha256 = file_sha256(path)
         if entry.slot is None:
             entry.slot = self._client.request_file({
-                "path": entry.relative, "kind": entry.kind, "fileName": path.name, "size": entry.size, "sha256": entry.sha256,
-                "contentType": mimetypes.guess_type(path.name)[0] or "application/octet-stream", "step": entry.step, "prompt": entry.prompt,
+                "path": entry.relative, "kind": entry.kind, "fileName": Path(entry.relative).name, "size": entry.size, "sha256": entry.sha256,
+                "contentType": mimetypes.guess_type(entry.relative)[0] or "application/octet-stream", "step": entry.step, "prompt": entry.prompt,
             })
             entry.artifact_id = str(entry.slot.get("artifactId") or "") or None
         if entry.slot.get("alreadyStored"):
@@ -702,7 +744,7 @@ class UploadQueue:
         offset = self._uploader.offset(entry.location) if entry.location else None
         if offset is None:
             try:
-                entry.location = self._uploader.create(path, entry.slot, entry.sha256)
+                entry.location = self._uploader.create(path, entry.slot, entry.sha256, Path(entry.relative).name)
             except Refused as error:
                 # An upload token is short-lived. When storage says it is no longer valid, ask Hartsy for a new one
                 # on the next try; any other refusal is final.
@@ -712,7 +754,7 @@ class UploadQueue:
                 entry.slot_refreshes += 1
                 raise RuntimeError("the upload token expired") from error
             offset = 0
-        self._uploader.send(path, entry.location, offset)
+        self._uploader.send(path, entry.location, offset, self._abort)
 
     def drain(self, grace_seconds: float, sleep: Callable[[float], None] = time.sleep) -> None:
         """Wait until every file has settled. After the grace period, whatever is still waiting is reported as not saved."""
@@ -723,13 +765,18 @@ class UploadQueue:
                     sleep(0.2)
             else:
                 sleep(1)
-        with self._lock:
+        # Close the queue: the attempt in flight stops at its next chunk, and only once it has stopped is anything still
+        # waiting written down as not saved. After this no file's outcome changes, so the report that follows is true.
+        self._abort.set()
+        self._stop.set()
+        with self._pump_lock, self._lock:
             for entry in self._files.values():
                 if entry.outcome == "waiting":
                     entry.outcome = "not_saved"
             self._save()
 
     def stop(self) -> None:
+        self._abort.set()
         self._stop.set()
 
 
@@ -780,10 +827,17 @@ class TrainerOutput:
             parts = re.split(rb"[\r\n]", pending)
             pending = parts.pop()
             for part in parts:
-                self.line(part.decode("utf-8", errors="replace"))
+                self._take(part)
         if pending:
-            self.line(pending.decode("utf-8", errors="replace"))
+            self._take(pending)
         stream.close()
+
+    def _take(self, raw: bytes) -> None:
+        """A reader that stops reading fills the pipe and freezes the trainer, so nothing a line does may stop it."""
+        try:
+            self.line(raw.decode("utf-8", errors="replace"))
+        except Exception as error:
+            print(f"[worker] a line of trainer output was dropped: {type(error).__name__}", flush=True)
 
     def line(self, text: str) -> None:
         """Take one line of trainer output."""
@@ -793,7 +847,9 @@ class TrainerOutput:
         with self._lock:
             self.last_output = self._clock()
             if PROGRESS_BAR.search(clean):
-                return
+                clean = AFTER_PROGRESS_BAR.sub("", clean).strip()
+                if not clean or PROGRESS_BAR.search(clean) or not any(character.isalpha() for character in clean):
+                    return
             self._lines.append(clean)
             del self._lines[:-2000]
             if not self._log_full:
@@ -801,9 +857,12 @@ class TrainerOutput:
                 if self._log_bytes + len(encoded) > MAX_LOG_BYTES:
                     self._log_full = True
                     encoded = b"[log cut here: it reached its size limit]\n"
-                with self._log_path.open("ab") as output:
-                    output.write(encoded)
-                self._log_bytes += len(encoded)
+                try:
+                    with self._log_path.open("ab") as output:
+                        output.write(encoded)
+                    self._log_bytes += len(encoded)
+                except OSError:
+                    self._log_full = True
 
     def tail(self, count: int = 20) -> list[str]:
         with self._lock:
@@ -830,24 +889,32 @@ def trainer_environment(job: Job, source: dict[str, str] | None = None) -> dict[
 
 
 def stop_process(process: subprocess.Popen) -> None:
-    """Stop the trainer and everything it started."""
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == "posix":
-            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-        else:
+    """Stop the trainer and everything it started. The trainer leads its own process group, so the group is signalled
+    even when the trainer has already exited: a child it left behind would hold the GPU and the output pipes."""
+    if os.name != "posix":
+        if process.poll() is None:
             process.terminate()
-        process.wait(timeout=15)
-    except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
-        try:
-            if os.name == "posix":
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-            else:
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
                 process.kill()
-        except (ProcessLookupError, OSError):
-            pass
-        process.wait()
+                process.wait()
+        return
+    stop_group(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+    stop_group(process.pid, signal.SIGKILL)
+    process.wait()
+
+
+def stop_group(group_id: int, signal_number: int) -> None:
+    """Signal a process group. One that is already gone is not an error."""
+    try:
+        os.killpg(group_id, signal_number)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
 def stall_reason(job: Job, now: float, started: float, last_step: int, last_step_at: float, last_output: float) -> str | None:
@@ -875,7 +942,7 @@ def read_loss(loss_db: Path, after_step: int = -1, limit: int = 500) -> list[tup
     try:
         connection = sqlite3.connect(f"file:{loss_db}?mode=ro", uri=True, timeout=2)
         try:
-            key = connection.execute("SELECT key FROM metric_keys ORDER BY CASE WHEN key = 'loss' THEN 0 WHEN lower(key) LIKE '%loss%' THEN 1 ELSE 2 END, key LIMIT 1").fetchone()
+            key = connection.execute("SELECT key FROM metric_keys WHERE lower(key) LIKE '%loss%' ORDER BY CASE WHEN key = 'loss' THEN 0 ELSE 1 END, key LIMIT 1").fetchone()
             if not key:
                 return []
             rows = connection.execute("SELECT step, COALESCE(value_real, CAST(value_text AS REAL)) FROM metrics WHERE key = ? AND step > ? ORDER BY step LIMIT ?", (key[0], after_step, limit)).fetchall()
@@ -908,6 +975,21 @@ def is_settled(path: Path, sizes: dict[Path, int], minimum_age: float, now: floa
     return previous == status.st_size and status.st_size > 0 and (now if now is not None else time.time()) - status.st_mtime >= minimum_age
 
 
+def is_whole_safetensors(path: Path) -> bool:
+    """Whether a .safetensors file is as long as its own header says. A trainer killed while saving leaves one that is not."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            header_length = int.from_bytes(stream.read(8), "little")
+            if header_length <= 0 or header_length > 100 * 1024 * 1024 or 8 + header_length > size:
+                return False
+            header = json.loads(stream.read(header_length))
+        ends = [tensor["data_offsets"][1] for name, tensor in header.items() if name != "__metadata__" and isinstance(tensor, dict) and "data_offsets" in tensor]
+        return size >= 8 + header_length + (max(ends) if ends else 0)
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return False
+
+
 def stage(path: Path, staging: Path) -> Path:
     """Keep a save from being deleted by the trainer's own clean-up while it uploads. A hard link costs no disk."""
     staging.mkdir(parents=True, exist_ok=True)
@@ -929,6 +1011,16 @@ class OutputScanner:
         self._queue = queue
         self._staging = staging
         self._sizes: dict[Path, int] = {}
+        # A save is "<run name>_<step, nine digits>.safetensors". Matching the run's own name first means a run whose
+        # name ends in digits does not have its finished model mistaken for a save.
+        self._save_name = re.compile(rf"^{re.escape(job.run_name)}_(\d{{9}})\.safetensors$", re.IGNORECASE)
+
+    def _step_of(self, name: str) -> int | None:
+        """The step a save was made at, or None for the finished model."""
+        if name.lower() == f"{self._job.run_name}.safetensors".lower():
+            return None
+        match = self._save_name.match(name) or CHECKPOINT_NAME.search(name)
+        return int(match.group(1)) if match else None
 
     def scan(self, final: bool = False) -> None:
         """Queue what is ready. On the final pass nothing more will be written, so everything present is ready."""
@@ -957,22 +1049,28 @@ class OutputScanner:
         for path in sorted(self._output_dir.iterdir()):
             if not path.is_file() or path.is_symlink() or path.name.startswith(".") or path.suffix.lower() != ".safetensors":
                 continue
-            match = CHECKPOINT_NAME.search(path.name)
-            if match is None and not final:
+            step = self._step_of(path.name)
+            if step is None and not final:
                 continue  # the finished model is only taken once the trainer has exited
-            relative = f"{'checkpoints' if match else 'model'}/{path.name}"
+            relative = f"{'checkpoints' if step is not None else 'model'}/{path.name}"
             if self._queue.knows(relative):
                 continue
-            if not final and not is_settled(path, self._sizes, minimum_age=5):
+            if not final:
+                if not is_settled(path, self._sizes, minimum_age=5):
+                    continue
+                # A save about to be written needs room. On the last pass nothing more is written, and a link needs none.
+                require_free_disk(WORK_ROOT, 64 * 1024**2, "next save")
+            if not is_whole_safetensors(path):
+                if final:
+                    log(f"{path.name} is incomplete and was not uploaded")
                 continue
-            require_free_disk(WORK_ROOT, 64 * 1024**2, "next save")
-            self._queue.add(relative, "checkpoint" if match else "weights", stage(path, self._staging), step=int(match.group(1)) if match else None)
+            self._queue.add(relative, "checkpoint" if step is not None else "weights", stage(path, self._staging), step=step)
 
     def final_weights(self) -> list[Path]:
         """The finished model files: saves in the output folder whose names carry no step."""
         if not self._output_dir.exists():
             return []
-        return [path for path in sorted(self._output_dir.iterdir()) if path.is_file() and path.suffix.lower() == ".safetensors" and not path.name.startswith(".") and CHECKPOINT_NAME.search(path.name) is None]
+        return [path for path in sorted(self._output_dir.iterdir()) if path.is_file() and path.suffix.lower() == ".safetensors" and not path.name.startswith(".") and self._step_of(path.name) is None and is_whole_safetensors(path)]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1005,6 +1103,7 @@ class Heartbeat:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.cancelled = threading.Event()
+        self._refusals = 0
         self._thread = threading.Thread(target=self._run, name="heartbeat", daemon=True)
 
     def set(self, **changes: Any) -> None:
@@ -1052,10 +1151,20 @@ class Heartbeat:
             }
         try:
             reply = self._client.progress(payload)
+        except Refused:
+            # Hartsy answered and does not know this run any more: its token is dead or the run is gone. Three in a row
+            # is not a blip, and a run nobody will accept is stopped.
+            self._refusals += 1
+            if self._refusals >= 3:
+                self.cancelled.set()
+            return
         except Exception:
             return
-        with self._lock:
-            del self._status.new_loss[:len(points)]
+        self._refusals = 0
+        if points:
+            with self._lock:
+                # By step, not by count: points added while the report was on its way are kept.
+                self._status.new_loss = [point for point in self._status.new_loss if point[0] > points[-1][0]]
         if reply.get("cancel"):
             self.cancelled.set()
 
@@ -1110,8 +1219,13 @@ class Run:
     def _write_state(self, **values: Any) -> None:
         state = self._read_state()
         state.update(values)
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(json.dumps(state), encoding="utf-8")
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.state_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(state), encoding="utf-8")
+            temporary.replace(self.state_path)
+        except OSError as error:
+            log(f"the run's state could not be written to disk: {type(error).__name__}")
 
     def _read_state(self) -> dict[str, Any]:
         try:
@@ -1141,6 +1255,8 @@ class Run:
             reset_directory(OUTPUT_ROOT)
             self.heartbeat.set(phase="downloading_dataset", message="Downloading the dataset")
             prepare_dataset(job, self.origins["dataset"])
+            if self.heartbeat.cancelled.is_set():
+                return "cancelled"
             self._download_models(job)
             if self.heartbeat.cancelled.is_set():
                 return "cancelled"
@@ -1175,6 +1291,7 @@ class Run:
             download_models(job, os.getenv("HF_TOKEN"), self.download, pause=self.sleep)
         finally:
             stop.set()
+            reporter.join(timeout=10)
 
     def _train(self, job: Job, output_dir: Path, scanner: OutputScanner) -> str:
         config_path = WORK_ROOT / f"{job.session_id}.yaml"
@@ -1183,7 +1300,7 @@ class Run:
         self.heartbeat.attach(self.queue, lambda: output.tail(20))
         command = [os.getenv("AI_TOOLKIT_PYTHON", sys.executable), str(TOOLKIT_ROOT / "run.py"), str(config_path)]
         process = subprocess.Popen(command, cwd=TOOLKIT_ROOT if TOOLKIT_ROOT.exists() else None, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=trainer_environment(job), start_new_session=os.name == "posix")
-        self._write_state(trainerStarted=True)
+        self._write_state(trainerStarted=True, trainerGroup=process.pid if os.name == "posix" else None)
         readers = [threading.Thread(target=output.feed, args=(stream,), daemon=True) for stream in (process.stdout, process.stderr)]
         for reader in readers:
             reader.start()
@@ -1279,6 +1396,12 @@ class Run:
         """This worker process started in a pod where a trainer had already been started, so the earlier process died.
         Training is not started again. Whatever is still on the disk is uploaded and the run is reported."""
         log("an earlier worker process had started the trainer; uploading what is on disk")
+        group = self._read_state().get("trainerGroup")
+        if isinstance(group, int) and os.name == "posix":
+            # The trainer was started in its own group and may have outlived the worker that started it.
+            stop_group(group, signal.SIGTERM)
+            self.sleep(5)
+            stop_group(group, signal.SIGKILL)
         exit_code = self._read_state().get("trainerExit")
         output_dir = (OUTPUT_ROOT / job.run_name).resolve()
         loss = read_loss(output_dir / "loss_log.db", limit=100000)
@@ -1324,15 +1447,24 @@ def main() -> int:
     if not base_url or not training_id or not token:
         log("HARTSY_CALLBACK_URL, HARTSY_TRAINING_ID and HARTSY_WORKER_TOKEN are required")
         remove_own_pod()
-        return 2
+        return EXIT_COULD_NOT_START
     try:
         origins = load_origins()
         client = HartsyClient(base_url, training_id, token, origins["callback"])
     except (ValueError, RuntimeError, OSError) as error:
         log(f"the worker cannot start: {error}")
         remove_own_pod()
-        return 2
-    outcome = Run(client, origins).execute()
+        return EXIT_COULD_NOT_START
+    try:
+        outcome = Run(client, origins).execute()
+    except BaseException as error:  # the last resort: a run never ends without a word
+        log(f"the worker stopped unexpectedly: {type(error).__name__}")
+        try:
+            client.failed({"errorClass": "unknown", "error": "The worker stopped unexpectedly", "detail": scrub(f"{type(error).__name__}: {error}")[-MAX_ERROR_DETAIL_CHARS:], "exitCode": None, "step": None, "files": [], "lossPoints": []})
+        except Exception:
+            pass
+        remove_own_pod()
+        return EXIT_FAILED
     log(f"the run ended: {outcome}. Waiting for Hartsy to remove the pod")
     # Hartsy removes the pod once it has the final report. If that never happens the pod removes itself.
     waited = 0
@@ -1340,7 +1472,7 @@ def main() -> int:
         time.sleep(30)
         waited += 30
     remove_own_pod()
-    return 0 if outcome == "completed" else 1
+    return EXIT_COMPLETED if outcome == "completed" else EXIT_FAILED
 
 
 if __name__ == "__main__":

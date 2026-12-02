@@ -15,7 +15,7 @@ HartsyWeb creates the pod with these environment values:
 | `HARTSY_CALLBACK_URL` | Hartsy's origin, for example `https://hartsy.ai`. Must be HTTPS and listed in `origins.json`. |
 | `HARTSY_TRAINING_ID` | The training's id. |
 | `HARTSY_WORKER_TOKEN` | The token for this one training. Sent only as `Authorization: Bearer`, never in a URL, and removed from every log line. |
-| `HF_TOKEN` | Used to download gated models. Passed to the trainer only when the job says the trainer needs it. |
+| `HF_TOKEN` | Used to download gated models. Passed to the trainer unless the job sets `trainerNeedsHfToken` to false. |
 
 RunPod itself adds `RUNPOD_POD_ID` and `RUNPOD_API_KEY`. The worker uses them for one thing: removing its own pod when Hartsy cannot be reached. They are never passed to the trainer and never logged. Set `AITK_SELF_REMOVE=0` to turn that off.
 
@@ -61,7 +61,7 @@ The config is validated before anything is downloaded.
 
 ```json
 {
-  "phase": "downloading_dataset | downloading_model | loading | training | saving",
+  "phase": "starting | downloading_dataset | downloading_model | loading | training | saving",
   "message": "Training, step 250 of 1,500",
   "progress": 17,
   "step": 250,
@@ -75,7 +75,7 @@ The config is validated before anything is downloaded.
 }
 ```
 
-`lossPoints` are the points since the last report Hartsy accepted. A loss that is not a finite number is left out. Reply: `{ "cancel": true }` stops the trainer and everything it started.
+`files` is `null` until the trainer starts. `lossPoints` are the points since the last report Hartsy accepted. A loss that is not a finite number is left out. Reply: `{ "cancel": true }` stops the trainer and everything it started. Three refusals (4xx) in a row do the same: Hartsy no longer knows the run.
 
 ### `POST file` (before each upload)
 
@@ -89,7 +89,7 @@ Reply:
 { "artifactId": "…", "uploadId": "…", "uploadToken": "…", "tusEndpoint": "https://storage.hartsy.ai/api/tus/uploads", "mediaType": "TrainingArtifact", "alreadyStored": false }
 ```
 
-The worker then uploads with TUS 1.0. `uploadToken`, `uploadId`, `mediaType`, `filename`, `filetype` and `hashSha256` travel in `Upload-Metadata`. An upload that is cut off continues from the offset storage reports. If storage says the token has expired, the worker asks for a new slot. The same `path` always asks for the same file.
+The worker then uploads with TUS 1.0. `uploadToken`, `uploadId`, `mediaType`, `requestId` (the same value as `uploadId`), `filename`, `filetype` and `hashSha256` travel in `Upload-Metadata`. `fileName` and `filename` are always the last part of `path`, whatever the file is called on the pod. An upload that is cut off continues from the offset storage reports. If storage says the token has expired, the worker asks for a new slot. The same `path` always asks for the same file.
 
 | `kind` | `path` | What it is |
 |---|---|---|
@@ -99,7 +99,7 @@ The worker then uploads with TUS 1.0. `uploadToken`, `uploadId`, `mediaType`, `f
 | `config` | `config/config.yaml` | The config the run used. |
 | `log` | `log/training-log.txt` | The whole trainer output with progress-bar redraws removed, up to 5 MB. |
 
-A save is never relabelled as the finished model. `optimizer.pt`, other pickles and hidden files are never uploaded.
+A save is never relabelled as the finished model. `optimizer.pt`, other pickles and hidden files are never uploaded, and neither is a `.safetensors` file that is shorter than its own header says (a save the trainer was killed while writing).
 
 ### `POST trainer-exited` (the moment the trainer stops, before the remaining uploads)
 
@@ -131,7 +131,7 @@ A save is never relabelled as the finished model. `optimizer.pt`, other pickles 
 
 ## What survives what
 
-- **The worker process restarts in the same pod.** `entrypoint.py` starts it once more. It does not train again: it uploads what is on the pod's disk and reports the run.
+- **The worker process restarts in the same pod.** The worker exits 0 (completed), 10 (failed or cancelled) or 11 (could not start); anything else, Python's own 1 included, is a crash, and `entrypoint.py` starts it once more. It does not train again: it uploads what is on the pod's disk and reports the run.
 - **The pod restarts or is lost.** The container disk is wiped. Anything not yet uploaded is gone. Files are uploaded as soon as they are complete to keep that small, and each file is registered with Hartsy before its upload starts, so Hartsy knows which files it never received.
 - **Storage is unreachable.** Uploads keep retrying during training and for `uploadGraceSeconds` after the trainer exits. What is still waiting then is reported `not_saved`.
 - **Hartsy is unreachable.** Training continues for `orphanSeconds`. A final report is retried for ten minutes; after that the pod removes itself.

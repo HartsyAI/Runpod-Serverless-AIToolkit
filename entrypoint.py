@@ -10,8 +10,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 0 completed, 1 failed or cancelled, 2 could not start. Anything else is the process dying on its own.
-EXPECTED_EXIT_CODES = {0, 1, 2}
+# 0 completed, 10 failed or cancelled, 11 could not start. Anything else, Python's own 1 for a crash included, is the
+# process dying on its own.
+EXPECTED_EXIT_CODES = {0, 10, 11}
 MAX_STARTS = 2
 
 
